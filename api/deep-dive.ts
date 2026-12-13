@@ -1,5 +1,7 @@
 export const config = { runtime: 'edge' };
 
+import { clientIp, json, rateLimit, str } from './_guard';
+
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -14,7 +16,17 @@ export default async function handler(req: Request): Promise<Response> {
     return new Response('Method not allowed', { status: 405 });
   }
 
-  const { symbol, name, category, description } = await req.json();
+  const limited = rateLimit(`deep-dive:${clientIp(req)}`, 30, 10 * 60_000);
+  if (!limited.ok) return json({ error: 'Too many requests. Please wait a moment.' }, 429, { ...CORS, 'Retry-After': String(limited.retryAfterSec) });
+
+  const body = await req.json().catch(() => null);
+  const symbol = str(body?.symbol, 40);
+  const name = str(body?.name, 120);
+  const category = str(body?.category, 80);
+  const description = str(body?.description, 2000);
+  if (symbol === null || name === null || category === null || description === null) {
+    return json({ error: 'Invalid request' }, 400, CORS);
+  }
 
   const anthropicResp = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -45,11 +57,8 @@ No headers. Plain prose. Be sharp and educational — assume a crypto beginner.`
   });
 
   if (!anthropicResp.ok) {
-    const err = await anthropicResp.text();
-    return new Response(JSON.stringify({ error: err }), {
-      status: anthropicResp.status,
-      headers: { 'Content-Type': 'application/json', ...CORS },
-    });
+    // Don't forward the provider's error body to the browser.
+    return json({ error: 'The AI service is unavailable right now.' }, anthropicResp.status === 429 ? 429 : 502, CORS);
   }
 
   return new Response(anthropicResp.body, {
