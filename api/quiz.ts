@@ -1,5 +1,7 @@
 export const config = { runtime: 'edge' };
 
+import { clientIp, json, rateLimit, str } from './_guard';
+
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -14,13 +16,22 @@ export default async function handler(req: Request): Promise<Response> {
     return new Response('Method not allowed', { status: 405 });
   }
 
-  const body = await req.json();
+  const limited = rateLimit(`quiz:${clientIp(req)}`, 60, 10 * 60_000);
+  if (!limited.ok) return json({ error: 'Too many requests. Please wait a moment.' }, 429, { ...CORS, 'Retry-After': String(limited.retryAfterSec) });
+
+  const body = await req.json().catch(() => null);
+  const bad = () => json({ error: 'Invalid request' }, 400, CORS);
+  if (!body || typeof body !== 'object') return bad();
   const { type } = body;
 
   let prompt: string;
 
   if (type === 'coin') {
-    const { symbol, name, category, description } = body;
+    const symbol = str(body.symbol, 40);
+    const name = str(body.name, 120);
+    const category = str(body.category, 80);
+    const description = str(body.description, 2000);
+    if (symbol === null || name === null || category === null || description === null) return bad();
     prompt = `Generate a multiple choice quiz question about ${name} (${symbol}), a ${category} cryptocurrency.
 
 Context: ${description}
@@ -34,7 +45,12 @@ Rules:
 - Explanation should be 1-2 sentences max
 - correctIndex is 0-3 corresponding to the correct option`;
   } else {
-    const { title, category, intro, keyPoints } = body;
+    const title = str(body.title, 200);
+    const category = str(body.category, 80);
+    const intro = str(body.intro, 2000);
+    const keyPoints: unknown = body.keyPoints;
+    if (title === null || category === null || intro === null) return bad();
+    if (!Array.isArray(keyPoints) || keyPoints.length > 12 || keyPoints.some((k) => str(k, 400) === null)) return bad();
     prompt = `Generate a multiple choice quiz question about this blockchain concept: "${title}" (${category}).
 
 Summary: ${intro}
@@ -65,11 +81,8 @@ Rules:
   });
 
   if (!anthropicResp.ok) {
-    const err = await anthropicResp.text();
-    return new Response(JSON.stringify({ error: err }), {
-      status: anthropicResp.status,
-      headers: { 'Content-Type': 'application/json', ...CORS },
-    });
+    // Don't forward the provider's error body to the browser.
+    return json({ error: 'The AI service is unavailable right now.' }, anthropicResp.status === 429 ? 429 : 502, CORS);
   }
 
   const data = await anthropicResp.json();
